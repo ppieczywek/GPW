@@ -20,6 +20,18 @@ namespace ExcelStyler
     }
 
     /// <summary>
+    /// Wyrównanie poziome treści komórki.
+    /// </summary>
+    public enum CellHorizontalAlignment
+    {
+        /// <summary>Wyrównanie pozostaje bez zmian.</summary>
+        Unchanged,
+        Left,
+        Center,
+        Right
+    }
+
+    /// <summary>
     /// Modyfikuje style komórek (czcionka, tło, obramowanie) w istniejącym pliku .xlsx
     /// przy użyciu Open XML SDK (DocumentFormat.OpenXml).
     ///
@@ -30,7 +42,9 @@ namespace ExcelStyler
     /// using (var styler = new ExcelCellStyler(@"C:\dane\raport.xlsx"))
     /// {
     ///     styler.ApplyStyle("Arkusz1", "B2:D10", "#FFFFFF", true, "#1F4E79", true, BorderThickness.Thin);
-    ///     styler.ApplyStyle("Arkusz1", "A1", "FF0000", false, null, true, BorderThickness.Thick);
+    ///     styler.ApplyStyle("Arkusz1", "A1", "FF0000", false, null, true, BorderThickness.Thick,
+    ///                       CellHorizontalAlignment.Center, 25);
+    ///     styler.SetColumnWidth("Arkusz1", "E1:G1", 12.5);
     /// } // zapis następuje przy Dispose()
     ///
     /// // albo jednorazowo:
@@ -81,11 +95,14 @@ namespace ExcelStyler
             bool bold,
             string backgroundColor,
             bool hasBorder,
-            BorderThickness borderThickness)
+            BorderThickness borderThickness,
+            CellHorizontalAlignment alignment = CellHorizontalAlignment.Unchanged,
+            double? columnWidth = null)
         {
             using (var styler = new ExcelCellStyler(filePath))
             {
-                styler.ApplyStyle(sheetName, cellRange, fontColor, bold, backgroundColor, hasBorder, borderThickness);
+                styler.ApplyStyle(sheetName, cellRange, fontColor, bold, backgroundColor, hasBorder, borderThickness,
+                                  alignment, columnWidth);
             }
         }
 
@@ -108,6 +125,14 @@ namespace ExcelStyler
         /// </param>
         /// <param name="hasBorder">Czy komórka ma mieć obramowanie (false = obramowanie usuwane).</param>
         /// <param name="borderThickness">Grubość obramowania: Thin, Thick lub None (None = brak obramowania).</param>
+        /// <param name="alignment">
+        /// Wyrównanie poziome treści: Left, Center, Right. Unchanged (domyślnie) = bez zmian.
+        /// Wyrównanie pionowe, zawijanie tekstu i wcięcia zostają zachowane.
+        /// </param>
+        /// <param name="columnWidth">
+        /// Szerokość kolumn objętych zakresem, w jednostkach jak w Excelu (liczba znaków, np. 20).
+        /// null (domyślnie) = szerokość bez zmian.
+        /// </param>
         public void ApplyStyle(
             string sheetName,
             string cellRange,
@@ -115,7 +140,9 @@ namespace ExcelStyler
             bool bold,
             string backgroundColor,
             bool hasBorder,
-            BorderThickness borderThickness)
+            BorderThickness borderThickness,
+            CellHorizontalAlignment alignment = CellHorizontalAlignment.Unchanged,
+            double? columnWidth = null)
         {
             if (_document == null)
                 throw new ObjectDisposedException(nameof(ExcelCellStyler));
@@ -127,6 +154,7 @@ namespace ExcelStyler
             string fontArgb = NormalizeColor(fontColor, nameof(fontColor));
             string fillArgb = NormalizeColor(backgroundColor, nameof(backgroundColor));
             var areas = ParseRanges(cellRange);
+            if (columnWidth.HasValue) ValidateWidth(columnWidth.Value, nameof(columnWidth));
 
             WorkbookPart workbookPart = _document.WorkbookPart
                 ?? throw new InvalidOperationException("Plik nie zawiera skoroszytu.");
@@ -165,7 +193,7 @@ namespace ExcelStyler
                         uint newStyle;
                         if (!styleMap.TryGetValue(oldStyle, out newStyle))
                         {
-                            newStyle = CreateDerivedCellFormat(stylesheet, oldStyle, fontArgb, bold, fillId, borderId);
+                            newStyle = CreateDerivedCellFormat(stylesheet, oldStyle, fontArgb, bold, fillId, borderId, alignment);
                             styleMap[oldStyle] = newStyle;
                         }
 
@@ -176,8 +204,42 @@ namespace ExcelStyler
                 }
             }
 
+            if (columnWidth.HasValue)
+            {
+                foreach (var area in areas)
+                    SetColumnWidthInternal(worksheet, area.Col1, area.Col2, columnWidth.Value);
+            }
+
             UpdateCounts(stylesheet);
             stylesheet.Save();
+            worksheet.Save();
+        }
+
+        /// <summary>
+        /// Ustawia szerokość wszystkich kolumn objętych zakresem (np. "B2:D10" -> kolumny B, C, D).
+        /// Zawartość i style komórek nie są zmieniane.
+        /// </summary>
+        /// <param name="sheetName">Nazwa arkusza.</param>
+        /// <param name="cellRange">Adres komórki lub zakresu, np. "A1", "B1:D1", "A1:A5,F1".</param>
+        /// <param name="width">Szerokość w jednostkach jak w Excelu (liczba znaków), 0–255.</param>
+        public void SetColumnWidth(string sheetName, string cellRange, double width)
+        {
+            if (_document == null)
+                throw new ObjectDisposedException(nameof(ExcelCellStyler));
+            if (string.IsNullOrWhiteSpace(sheetName))
+                throw new ArgumentException("Nie podano nazwy arkusza.", nameof(sheetName));
+            if (string.IsNullOrWhiteSpace(cellRange))
+                throw new ArgumentException("Nie podano adresu komórki lub zakresu.", nameof(cellRange));
+            ValidateWidth(width, nameof(width));
+
+            var areas = ParseRanges(cellRange);
+            WorkbookPart workbookPart = _document.WorkbookPart
+                ?? throw new InvalidOperationException("Plik nie zawiera skoroszytu.");
+            Worksheet worksheet = GetWorksheetPart(workbookPart, sheetName).Worksheet;
+
+            foreach (var area in areas)
+                SetColumnWidthInternal(worksheet, area.Col1, area.Col2, width);
+
             worksheet.Save();
         }
 
@@ -361,7 +423,8 @@ namespace ExcelStyler
         /// i ochrona są kopiowane bez zmian.
         /// </summary>
         private static uint CreateDerivedCellFormat(
-            Stylesheet ss, uint oldStyleIndex, string fontArgb, bool bold, uint? fillId, uint borderId)
+            Stylesheet ss, uint oldStyleIndex, string fontArgb, bool bold, uint? fillId, uint borderId,
+            CellHorizontalAlignment alignment)
         {
             var cellFormats = ss.CellFormats.Elements<CellFormat>().ToList();
             CellFormat baseFormat = oldStyleIndex < cellFormats.Count ? cellFormats[(int)oldStyleIndex] : cellFormats[0];
@@ -388,6 +451,32 @@ namespace ExcelStyler
 
             newFormat.BorderId = borderId;
             newFormat.ApplyBorder = true;
+
+            if (alignment != CellHorizontalAlignment.Unchanged)
+            {
+                // Zachowujemy istniejące ustawienia (pionowe wyrównanie, zawijanie, wcięcie),
+                // zmieniamy tylko wyrównanie poziome. <alignment> musi być pierwszym dzieckiem <xf>.
+                Alignment align = newFormat.GetFirstChild<Alignment>();
+                if (align == null)
+                {
+                    align = new Alignment();
+                    newFormat.PrependChild(align);
+                }
+
+                switch (alignment)
+                {
+                    case CellHorizontalAlignment.Left:
+                        align.Horizontal = HorizontalAlignmentValues.Left;
+                        break;
+                    case CellHorizontalAlignment.Center:
+                        align.Horizontal = HorizontalAlignmentValues.Center;
+                        break;
+                    default:
+                        align.Horizontal = HorizontalAlignmentValues.Right;
+                        break;
+                }
+                newFormat.ApplyAlignment = true;
+            }
 
             if (newFormat.NumberFormatId == null) newFormat.NumberFormatId = 0;
             if (newFormat.FormatId == null) newFormat.FormatId = 0;
@@ -517,6 +606,104 @@ namespace ExcelStyler
 
             foreach (var child in children) child.Remove();
             foreach (var child in sorted) parent.AppendChild(child);
+        }
+
+        // ------------------------------------------------------------------
+        //  Szerokość kolumn
+        // ------------------------------------------------------------------
+
+        private static void ValidateWidth(double width, string paramName)
+        {
+            if (double.IsNaN(width) || width < 0 || width > 255)
+                throw new ArgumentOutOfRangeException(paramName, "Szerokość kolumny musi mieścić się w zakresie 0–255.");
+        }
+
+        /// <summary>
+        /// Przelicza szerokość widoczną w Excelu (liczba znaków) na wartość zapisywaną w pliku
+        /// (która zawiera margines). Zakłada domyślną czcionkę Calibri 11 (cyfra = 7 px).
+        /// </summary>
+        private static double ToStoredWidth(double excelWidth)
+        {
+            if (excelWidth <= 0) return 0;
+            const double maxDigitWidth = 7.0;
+            return Math.Truncate((excelWidth * maxDigitWidth + 5) / maxDigitWidth * 256) / 256;
+        }
+
+        /// <summary>
+        /// Ustawia szerokość kolumn col1..col2. Istniejące definicje &lt;col&gt; nachodzące na ten
+        /// przedział są dzielone, tak aby kolumny spoza przedziału zachowały swoje ustawienia
+        /// (szerokość, styl, ukrycie, grupowanie).
+        /// </summary>
+        private static void SetColumnWidthInternal(Worksheet worksheet, uint col1, uint col2, double excelWidth)
+        {
+            double stored = ToStoredWidth(excelWidth);
+
+            Columns columns = worksheet.GetFirstChild<Columns>();
+            if (columns == null)
+            {
+                columns = new Columns();
+                SheetData sheetData = worksheet.GetFirstChild<SheetData>();
+                if (sheetData != null) worksheet.InsertBefore(columns, sheetData);
+                else worksheet.AppendChild(columns);
+            }
+
+            var result = new List<Column>();
+            var covered = new List<KeyValuePair<uint, uint>>();
+
+            foreach (Column c in columns.Elements<Column>().ToList())
+            {
+                uint min = c.Min != null ? c.Min.Value : 0u;
+                uint max = c.Max != null ? c.Max.Value : min;
+
+                if (max < col1 || min > col2)
+                {
+                    result.Add(c);
+                    continue;
+                }
+
+                if (min < col1)
+                {
+                    var left = (Column)c.CloneNode(true);
+                    left.Min = min; left.Max = col1 - 1;
+                    result.Add(left);
+                }
+
+                var middle = (Column)c.CloneNode(true);
+                middle.Min = Math.Max(min, col1);
+                middle.Max = Math.Min(max, col2);
+                middle.Width = stored;
+                middle.CustomWidth = true;
+                result.Add(middle);
+                covered.Add(new KeyValuePair<uint, uint>(middle.Min.Value, middle.Max.Value));
+
+                if (max > col2)
+                {
+                    var right = (Column)c.CloneNode(true);
+                    right.Min = col2 + 1; right.Max = max;
+                    result.Add(right);
+                }
+            }
+
+            // Kolumny bez dotychczasowej definicji – nowe wpisy <col>.
+            covered.Sort((a, b) => a.Key.CompareTo(b.Key));
+            uint next = col1;
+            foreach (var range in covered)
+            {
+                if (range.Key > next)
+                    result.Add(NewColumn(next, range.Key - 1, stored));
+                next = Math.Max(next, range.Value + 1);
+            }
+            if (next <= col2)
+                result.Add(NewColumn(next, col2, stored));
+
+            foreach (Column c in columns.Elements<Column>().ToList()) c.Remove();
+            foreach (var c in result.OrderBy(c => c.Min != null ? c.Min.Value : 0u))
+                columns.AppendChild(c);
+        }
+
+        private static Column NewColumn(uint min, uint max, double storedWidth)
+        {
+            return new Column { Min = min, Max = max, Width = storedWidth, CustomWidth = true };
         }
 
         // ------------------------------------------------------------------
